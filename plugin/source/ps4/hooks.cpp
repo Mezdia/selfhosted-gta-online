@@ -41,7 +41,9 @@ CreateRequestWithUrlFn g_trampolineCreateRequest = nullptr;
 CreateConnectionWithUrlFn g_trampolineCreateConnection = nullptr;
 
 // Exact-form prologue instruction length, or 0 when the encoding is not one we
-// have proven. Only canonical prologue forms are accepted.
+// have proven. Only canonical, non-control-flow prologue forms are accepted;
+// anything else stops the steal (the 5-byte rel32 detour fallback in
+// installDetour then needs only >= 5 safe bytes).
 std::size_t prologueInsnLength(const uint8_t* p) {
     if (p[0] == 0xF3 && p[1] == 0x0F && p[2] == 0x1E && p[3] == 0xFA) return 4; // endbr64
     if (p[0] >= 0x50 && p[0] <= 0x57) return 1;                                  // push r64
@@ -54,6 +56,23 @@ std::size_t prologueInsnLength(const uint8_t* p) {
     if (p[0] == 0x4C && p[1] == 0x89 && p[2] >= 0x64 && p[2] <= 0x7C && p[3] == 0x24) return 5;   // mov [rsp+i],r8-r15
     if (p[0] == 0x48 && p[1] == 0x8B && p[2] == 0xC4) return 3;                  // mov rax,rsp
     if (p[0] == 0x48 && p[1] == 0x8B && (p[2] == 0x5C || p[2] == 0x6C || p[2] == 0x74 || p[2] == 0x7C) && p[3] == 0x24) return 5; // mov r64,[rsp+i]
+    // Register-register moves (any REX.W prefix, mod=11): mov r64/r32, r64/r32.
+    // Seen in libSceNpManager/libSceNet prologues (mov r15,rsi / mov rbx,rdi).
+    if (p[0] >= 0x48 && p[0] <= 0x4F && p[1] == 0x89 && (p[2] & 0xC0) == 0xC0) return 3;
+    if (p[0] == 0x89 && (p[1] & 0xC0) == 0xC0) return 2;
+    if (p[0] == 0x8B && (p[1] & 0xC0) == 0xC0) return 2;
+    // RIP-relative lea/mov (mod=00, rm=101): 7 bytes with disp32.
+    if (p[0] >= 0x48 && p[0] <= 0x4F && p[1] == 0x8D && (p[2] & 0xC7) == 0x05) return 7;
+    if (p[0] >= 0x48 && p[0] <= 0x4F && p[1] == 0x8B && (p[2] & 0xC7) == 0x05) return 7;
+    // Stack alignment / adjustment.
+    if (p[0] == 0x48 && p[1] == 0x83 && p[2] == 0xE4) return 4; // and rsp,imm8
+    if (p[0] == 0x48 && p[1] == 0x83 && p[2] == 0xC4) return 4; // add rsp,imm8
+    // mov reg,imm32 (with and without REX.B).
+    if (p[0] >= 0xB8 && p[0] <= 0xBF) return 5;
+    if (p[0] == 0x41 && p[1] >= 0xB8 && p[1] <= 0xBF) return 6;
+    // xor r32,r32 zeroing (thunk prefixes and prologue forms).
+    if (p[0] >= 0x44 && p[0] <= 0x47 && p[1] == 0x31 && (p[2] & 0xC0) == 0xC0) return 3;
+    if (p[0] == 0x31 && (p[1] & 0xC0) == 0xC0) return 2;
     return 0;
 }
 
@@ -73,8 +92,11 @@ std::string hexBytes(const uint8_t* p, std::size_t n) {
 void* installDetour(void* target, void* hook, const char* name) {
     auto* code = static_cast<uint8_t*>(target);
     // Follow import thunks (jmp rel32 / jmp qword [rip+disp]) to the real body;
-    // lib* exports are frequently 5-byte jump stubs padded with NOPs.
-    for (int hop = 0; hop < 4; ++hop) {
+    // lib* exports are frequently 5-byte jump stubs padded with NOPs. Some
+    // thunks zero argument registers first (xor r8d,r8d / xor r9d,r9d before
+    // the jmp, e.g. libc send) — skip only those inert zeroings (reg==rm),
+    // never pushes or anything with side effects.
+    for (int hop = 0; hop < 8; ++hop) {
         if (code[0] == 0xE9) {
             std::int32_t rel = 0;
             std::memcpy(&rel, code + 1, 4);
@@ -86,23 +108,47 @@ void* installDetour(void* target, void* hook, const char* name) {
             std::memcpy(&next, code + 6 + disp, 8);
             if (!next) break;
             code = static_cast<uint8_t*>(next);
+        } else if (code[0] >= 0x44 && code[0] <= 0x47 && code[1] == 0x31 &&
+                   (code[2] & 0xC0) == 0xC0 && ((code[2] >> 3) & 7) == (code[2] & 7)) {
+            code += 3; // xor r8d-r15d, same reg (inert thunk prefix)
+        } else if (code[0] == 0x31 && (code[1] & 0xC0) == 0xC0 &&
+                   ((code[1] >> 3) & 7) == (code[1] & 7)) {
+            code += 2; // xor eax/ecx/edx, same reg
         } else {
             break;
         }
     }
 
     std::size_t stolen = 0;
+    bool absolute = false;
     while (stolen < 24) {
         const std::size_t length = prologueInsnLength(code + stolen);
-        if (length == 0) {
-            log(std::string("hook refused (unknown prologue) ") + name + " bytes=" + hexBytes(code, 24));
+        if (length == 0) break; // unsafe/control-flow next: stop with what we have
+        stolen += length;
+        if (stolen >= 14) { absolute = true; break; }
+    }
+
+    // Short-detour fallback: some exports reach a call/jump before 14 safe
+    // bytes (e.g. sceNpCheckCallback) — a 5-byte jmp rel32 still works when
+    // the hook address is in int32 range of the target (same process map).
+    bool rel32Mode = false;
+    std::int32_t rel32 = 0;
+    if (!absolute && stolen >= 5) {
+        const std::int64_t diff =
+            static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(hook)) -
+            static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(code) + 5);
+        if (diff >= INT32_MIN && diff <= INT32_MAX) {
+            rel32Mode = true;
+            rel32 = static_cast<std::int32_t>(diff);
+        } else {
+            log(std::string("hook refused (rel32 out of range) ") + name);
             return nullptr;
         }
-        stolen += length;
-        if (stolen >= 14) break;
     }
-    if (stolen < 14 || stolen + 14 > 64 || g_trampolineCursor + 64 > sizeof(g_trampolinePage)) {
-        log(std::string("hook refused (no space / short prologue) ") + name);
+    if ((!absolute && !rel32Mode) || stolen + 14 > 64 ||
+        g_trampolineCursor + 64 > sizeof(g_trampolinePage)) {
+        log(std::string("hook refused (unknown/short prologue) ") + name +
+            " bytes=" + hexBytes(code, 24));
         return nullptr;
     }
 
@@ -130,22 +176,31 @@ void* installDetour(void* target, void* hook, const char* name) {
         return nullptr;
     }
 
-    // Overwrite the prologue with: jmp qword ptr [rip+0] ; .quad hook
+    // Overwrite the prologue: absolute `jmp qword ptr [rip+0] ; .quad hook`
+    // (14 bytes), or the short `jmp rel32` (5 bytes) in rel32 mode.
     uint8_t patch[14];
-    patch[0] = 0xFF; patch[1] = 0x25;
-    patch[2] = 0x00; patch[3] = 0x00; patch[4] = 0x00; patch[5] = 0x00;
-    const std::uint64_t hookAddress = reinterpret_cast<std::uint64_t>(hook);
-    std::memcpy(patch + 6, &hookAddress, 8);
-    std::memcpy(code, patch, sizeof(patch));
-    for (std::size_t i = 14; i < stolen; ++i) code[i] = 0x90; // pad the un-replayed tail
+    std::size_t patchLen = 14;
+    if (absolute) {
+        patch[0] = 0xFF; patch[1] = 0x25;
+        patch[2] = 0x00; patch[3] = 0x00; patch[4] = 0x00; patch[5] = 0x00;
+        const std::uint64_t hookAddress = reinterpret_cast<std::uint64_t>(hook);
+        std::memcpy(patch + 6, &hookAddress, 8);
+    } else {
+        patch[0] = 0xE9;
+        std::memcpy(patch + 1, &rel32, 4);
+        patchLen = 5;
+    }
+    std::memcpy(code, patch, patchLen);
+    for (std::size_t i = patchLen; i < stolen; ++i) code[i] = 0x90; // pad the un-replayed tail
 
     g_trampolineCursor += ((stolen + 14 + 15) / 16 + 1) * 16;
 
-    if (std::memcmp(code, patch, sizeof(patch)) != 0) {
+    if (std::memcmp(code, patch, patchLen) != 0) {
         log(std::string("hook verify FAILED ") + name);
         return nullptr;
     }
-    log(std::string("hook installed ") + name + " stolen=" + std::to_string(stolen));
+    log(std::string("hook installed ") + name + " stolen=" + std::to_string(stolen) +
+        (rel32Mode ? " (rel32)" : ""));
     return trampoline;
 }
 
