@@ -20,11 +20,14 @@
 #include "lso/runtime.hpp"
 #include "lso/useragent.hpp"
 
-#if defined(__ORBIS__)
-#include <sys/socket.h>
-#else
+#if defined(_WIN32) && !defined(__ORBIS__)
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 namespace {
