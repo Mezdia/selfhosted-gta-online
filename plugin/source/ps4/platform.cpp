@@ -310,6 +310,36 @@ bool armHooks(bool verbose) {
         }
         installNpHooks(npAddr[0], npAddr[1], npAddr[2], npAddr[3], npAddr[4], npAddr[5],
                        npAddr[6], npAddr[7], npAddr[8], npAddr[9], npAddr[10]);
+
+        // Callback registration/delivery + remaining sync/async gates.
+        static const char* const kNpCallbackSymbols[] = {
+            "sceNpRegisterStateCallback",
+            "sceNpRegisterStateCallbackA",
+            "sceNpRegisterStateCallbackForToolkit",
+            "sceNpUnregisterStateCallback",
+            "sceNpUnregisterStateCallbackA",
+            "sceNpUnregisterStateCallbackForToolkit",
+            "sceNpRegisterNpReachabilityStateCallback",
+            "sceNpUnregisterNpReachabilityStateCallback",
+            "sceNpCheckCallback",
+            "sceNpCheckCallbackForLib",
+            "sceNpIsPlusMember",
+            "sceNpGetNpId",
+            "sceNpCheckNpReachability",
+        };
+        void* npCbAddr[13] = {};
+        for (int i = 0; i < 13; ++i) {
+            const int rc = sceKernelDlsym(npHandle, kNpCallbackSymbols[i], &npCbAddr[i]);
+            if (rc == 0 && npCbAddr[i]) {
+                logTag((std::string("np ") + kNpCallbackSymbols[i]).c_str(),
+                       static_cast<long>(reinterpret_cast<std::uintptr_t>(npCbAddr[i])));
+            } else {
+                log(std::string("dlsym failed np ") + kNpCallbackSymbols[i] + " rc=" + std::to_string(rc));
+            }
+        }
+        installNpCallbackHooks(npCbAddr[0], npCbAddr[1], npCbAddr[2], npCbAddr[3], npCbAddr[4],
+                               npCbAddr[5], npCbAddr[6], npCbAddr[7], npCbAddr[8], npCbAddr[9],
+                               npCbAddr[10], npCbAddr[11], npCbAddr[12]);
         g_npArmed.store(1);
     } else if (npHandle < 0) {
         log("libSceNpManager: not loaded yet");

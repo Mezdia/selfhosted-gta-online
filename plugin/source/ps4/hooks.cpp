@@ -618,17 +618,147 @@ void logNpCall(const char* name, int value) {
     }
 }
 
+// --- NP state callbacks -------------------------------------------------
+// Games learn sign-in transitions from callbacks delivered on their own
+// thread inside sceNpCheckCallback (single delivery path, per the shadPS4
+// libSceNpManager reference) — polling answers alone never fire them, and
+// a game waiting for the SignedIn event stays gated forever. Capture each
+// registration, then deliver one synthetic SignedIn/Reachable event from
+// the first CheckCallback after the game's user id is known (harvested
+// from its own GetState-style calls below).
+using NpStateCallbackLegacyFn = void (*)(int32_t userId, uint32_t state, void* npId, void* userdata);
+using NpStateCallbackAFn = void (*)(int32_t userId, uint32_t state, void* userdata);
+using NpReachabilityCallbackFn = void (*)(int32_t userId, uint32_t reachability, void* userdata);
+using NpRegisterCallbackFn = int (*)(void* callback, void* userdata);
+using NpUnregisterCallbackFn = int (*)(void);
+using NpUnregisterCallbackAFn = int (*)(int32_t callbackId);
+using NpCheckCallbackFn = int (*)(void);
+using NpIsPlusMemberFn = int (*)(int32_t userId, bool* result);
+using NpGetNpIdFn = int (*)(int32_t userId, void* npId);
+using NpCheckReqUserFn = int (*)(int32_t reqId, int32_t userId);
+
+// kind: 0 = legacy (callback carries an OrbisNpId*), 1 = A-variant, 2 = toolkit
+struct CapturedStateCallback {
+    void* fn = nullptr;
+    void* userdata = nullptr;
+    int kind = 0;
+    int handle = 0; // A-variant registration handle (for unregister matching)
+    bool fired = false;
+    bool active = false;
+};
+CapturedStateCallback g_stateCallbacks[8] = {};
+int g_stateCallbackCount = 0;
+
+struct CapturedReachabilityCallback {
+    void* fn = nullptr;
+    void* userdata = nullptr;
+    bool fired = false;
+    bool active = false;
+};
+CapturedReachabilityCallback g_reachCallbacks[4] = {};
+int g_reachCallbackCount = 0;
+
+int32_t g_lastNpUserId = 0;
+bool g_haveNpUserId = false;
+
+void noteNpUserId(int32_t userId) {
+    if (userId > 0) {
+        g_lastNpUserId = userId;
+        g_haveNpUserId = true;
+    }
+}
+
+void captureStateCallback(void* fn, void* userdata, int kind, int handle) {
+    if (!fn || g_stateCallbackCount >= 8) return;
+    CapturedStateCallback& entry = g_stateCallbacks[g_stateCallbackCount++];
+    entry.fn = fn;
+    entry.userdata = userdata;
+    entry.kind = kind;
+    entry.handle = handle;
+    entry.fired = false;
+    entry.active = true;
+}
+
+void captureReachabilityCallback(void* fn, void* userdata) {
+    if (!fn || g_reachCallbackCount >= 4) return;
+    CapturedReachabilityCallback& entry = g_reachCallbacks[g_reachCallbackCount++];
+    entry.fn = fn;
+    entry.userdata = userdata;
+    entry.fired = false;
+    entry.active = true;
+}
+
+void deactivateStateCallbacks(int kind, int handle) {
+    for (auto& entry : g_stateCallbacks) {
+        if (!entry.active) continue;
+        if (kind == 1) {
+            if (entry.kind == 1 && entry.handle == handle) entry.active = false;
+        } else if (entry.kind == kind) {
+            entry.active = false;
+        }
+    }
+}
+
+void firePendingNpCallbacks() {
+    if (!g_haveNpUserId) return;
+    // OrbisNpId: OrbisNpOnlineId handle (20 bytes) + 16 reserved bytes.
+    uint8_t npId[36] = {};
+    const char* name = "LSO_Player";
+    for (int i = 0; name[i] != '\0' && i < 16; ++i) npId[i] = static_cast<uint8_t>(name[i]);
+
+    for (auto& entry : g_stateCallbacks) {
+        if (!entry.active || entry.fired || !entry.fn) continue;
+        entry.fired = true;
+        if (entry.kind == 0) {
+            reinterpret_cast<NpStateCallbackLegacyFn>(entry.fn)(
+                g_lastNpUserId, 2 /* SignedIn */, npId, entry.userdata);
+        } else {
+            reinterpret_cast<NpStateCallbackAFn>(entry.fn)(
+                g_lastNpUserId, 2 /* SignedIn */, entry.userdata);
+        }
+        log(std::string("np fired SignedIn callback kind=") + std::to_string(entry.kind));
+    }
+    for (auto& entry : g_reachCallbacks) {
+        if (!entry.active || entry.fired || !entry.fn) continue;
+        entry.fired = true;
+        reinterpret_cast<NpReachabilityCallbackFn>(entry.fn)(
+            g_lastNpUserId, 2 /* Reachable */, entry.userdata);
+        log("np fired Reachable callback");
+    }
+}
+
+NpRegisterCallbackFn g_trampolineNpRegisterState = nullptr;
+NpRegisterCallbackFn g_trampolineNpRegisterStateA = nullptr;
+NpRegisterCallbackFn g_trampolineNpRegisterToolkit = nullptr;
+NpUnregisterCallbackFn g_trampolineNpUnregisterState = nullptr;
+NpUnregisterCallbackFn g_trampolineNpUnregisterToolkit = nullptr;
+NpUnregisterCallbackAFn g_trampolineNpUnregisterStateA = nullptr;
+NpRegisterCallbackFn g_trampolineNpRegisterReachability = nullptr;
+NpUnregisterCallbackFn g_trampolineNpUnregisterReachability = nullptr;
+NpCheckCallbackFn g_trampolineNpCheckCallback = nullptr;
+NpCheckCallbackFn g_trampolineNpCheckCallbackForLib = nullptr;
+NpIsPlusMemberFn g_trampolineNpIsPlusMember = nullptr;
+NpGetNpIdFn g_trampolineNpGetNpId = nullptr;
+NpCheckReqUserFn g_trampolineNpCheckReachability = nullptr;
+
 } // namespace
 
 extern "C" int lsoHookNpGetState(int userId, uint32_t* state) {
+    noteNpUserId(userId);
     int rc = -1;
-    if (g_trampolineNpGetState) rc = g_trampolineNpGetState(userId, state);
+    uint32_t orig = 999;
+    if (g_trampolineNpGetState) {
+        rc = g_trampolineNpGetState(userId, state);
+        if (state) orig = *state; // empirical enum evidence for the log
+    }
     if (state) *state = 2; // ORBIS_NP_STATE_SIGNED_IN
-    logNpCall("sceNpGetState", rc);
+    logNpCall("sceNpGetState orig", static_cast<int>(orig));
+    logNpCall("sceNpGetState rc", rc);
     return 0;
 }
 
 extern "C" int lsoHookNpGetNpReachabilityState(int userId, uint32_t* state) {
+    noteNpUserId(userId);
     int rc = -1;
     if (g_trampolineNpGetReachability) rc = g_trampolineNpGetReachability(userId, state);
     if (state) *state = 2; // ORBIS_NP_REACHABILITY_REACHABLE
@@ -637,6 +767,7 @@ extern "C" int lsoHookNpGetNpReachabilityState(int userId, uint32_t* state) {
 }
 
 extern "C" int lsoHookNpHasSignedUp(int userId, bool* hasSignedUp) {
+    noteNpUserId(userId);
     int rc = -1;
     if (g_trampolineNpHasSignedUp) rc = g_trampolineNpHasSignedUp(userId, hasSignedUp);
     if (hasSignedUp) *hasSignedUp = true;
@@ -645,6 +776,7 @@ extern "C" int lsoHookNpHasSignedUp(int userId, bool* hasSignedUp) {
 }
 
 extern "C" int lsoHookNpManagerIntGetSigninState(int userId, uint32_t* state) {
+    noteNpUserId(userId);
     int rc = -1;
     if (g_trampolineNpIntGetSigninState) rc = g_trampolineNpIntGetSigninState(userId, state);
     if (state) *state = 2; // signed in
@@ -687,6 +819,7 @@ extern "C" int lsoHookNpWaitAsync(int reqId, int* result) {
 }
 
 extern "C" int lsoHookNpGetAccountIdA(int userId, uint64_t* accountId) {
+    noteNpUserId(userId);
     int rc = -1;
     if (g_trampolineNpGetAccountIdA) rc = g_trampolineNpGetAccountIdA(userId, accountId);
     // Offline/jailbroken profiles have no NP account id; the ROS ticket
@@ -701,6 +834,7 @@ extern "C" int lsoHookNpGetAccountIdA(int userId, uint64_t* accountId) {
 }
 
 extern "C" int lsoHookNpGetOnlineId(int userId, void* onlineId) {
+    noteNpUserId(userId);
     int rc = -1;
     if (g_trampolineNpGetOnlineId) rc = g_trampolineNpGetOnlineId(userId, onlineId);
     if (rc != 0 && onlineId && reinterpret_cast<std::uintptr_t>(onlineId) >= 0x10000) {
@@ -715,13 +849,47 @@ extern "C" int lsoHookNpGetOnlineId(int userId, void* onlineId) {
     return rc;
 }
 
-// Diagnostic-only: passthrough with call logging until the on-console log
-// shows which value the game acts on (availability/member-type semantics
-// are not pinned by the bundled headers).
-extern "C" int lsoHookNpCheckNpAvailabilityA(int32_t flags, int32_t userId) {
+// Availability is an async request completion (CompleteRequest(OK) when
+// signed in, per the reference): answer locally and let Poll/Wait finish
+// it synchronously through the forced-request path.
+extern "C" int lsoHookNpCheckNpAvailabilityA(int32_t reqId, int32_t userId) {
+    noteNpUserId(userId);
+    noteForcedPlusRequest(reqId);
+    logNpCall("sceNpCheckNpAvailabilityA forced reqId", reqId);
+    (void)g_trampolineNpCheckAvailabilityA;
+    return 0;
+}
+
+extern "C" int lsoHookNpCheckNpReachability(int32_t reqId, int32_t userId) {
+    noteNpUserId(userId);
+    noteForcedPlusRequest(reqId);
+    logNpCall("sceNpCheckNpReachability forced reqId", reqId);
+    (void)g_trampolineNpCheckReachability;
+    return 0;
+}
+
+extern "C" int lsoHookNpIsPlusMember(int32_t userId, bool* result) {
+    noteNpUserId(userId);
     int rc = -1;
-    if (g_trampolineNpCheckAvailabilityA) rc = g_trampolineNpCheckAvailabilityA(flags, userId);
-    logNpCall("sceNpCheckNpAvailabilityA rc", rc);
+    if (g_trampolineNpIsPlusMember) rc = g_trampolineNpIsPlusMember(userId, result);
+    if (result) *result = true;
+    logNpCall("sceNpIsPlusMember rc", rc);
+    return 0;
+}
+
+extern "C" int lsoHookNpGetNpId(int32_t userId, void* npId) {
+    noteNpUserId(userId);
+    int rc = -1;
+    if (g_trampolineNpGetNpId) rc = g_trampolineNpGetNpId(userId, npId);
+    if (rc != 0 && npId && reinterpret_cast<std::uintptr_t>(npId) >= 0x10000) {
+        // OrbisNpId: handle (20B) + reserved[16]; mirror GetOnlineId fallback.
+        auto* bytes = static_cast<uint8_t*>(npId);
+        for (int i = 0; i < 36; ++i) bytes[i] = 0;
+        const char* name = "LSO_Player";
+        for (int i = 0; name[i] != '\0' && i < 16; ++i) bytes[i] = static_cast<uint8_t>(name[i]);
+        rc = 0;
+    }
+    logNpCall("sceNpGetNpId rc", rc);
     return rc;
 }
 
@@ -733,6 +901,224 @@ extern "C" int lsoHookNpManagerIntGetPlusMemberTypeNB(int userId, uint32_t* memb
     logNpCall("sceNpManagerIntGetPlusMemberTypeNB type",
               memberType ? static_cast<int>(*memberType) : -1);
     return rc;
+}
+
+extern "C" int lsoHookNpRegisterStateCallback(void* callback, void* userdata) {
+    int rc = -1;
+    if (g_trampolineNpRegisterState) rc = g_trampolineNpRegisterState(callback, userdata);
+    if (rc == 0) captureStateCallback(callback, userdata, 0, 0);
+    logNpCall("sceNpRegisterStateCallback rc", rc);
+    return rc;
+}
+
+extern "C" int lsoHookNpRegisterStateCallbackA(void* callback, void* userdata) {
+    int rc = -1;
+    if (g_trampolineNpRegisterStateA) rc = g_trampolineNpRegisterStateA(callback, userdata);
+    if (rc > 0) captureStateCallback(callback, userdata, 1, rc);
+    logNpCall("sceNpRegisterStateCallbackA handle", rc);
+    return rc;
+}
+
+extern "C" int lsoHookNpRegisterStateCallbackForToolkit(void* callback, void* userdata) {
+    int rc = -1;
+    if (g_trampolineNpRegisterToolkit) rc = g_trampolineNpRegisterToolkit(callback, userdata);
+    if (rc == 0) captureStateCallback(callback, userdata, 2, 0);
+    logNpCall("sceNpRegisterStateCallbackForToolkit rc", rc);
+    return rc;
+}
+
+extern "C" int lsoHookNpUnregisterStateCallback() {
+    deactivateStateCallbacks(0, 0);
+    int rc = -1;
+    if (g_trampolineNpUnregisterState) rc = g_trampolineNpUnregisterState();
+    return rc;
+}
+
+extern "C" int lsoHookNpUnregisterStateCallbackA(int32_t callbackId) {
+    deactivateStateCallbacks(1, callbackId);
+    int rc = -1;
+    if (g_trampolineNpUnregisterStateA) rc = g_trampolineNpUnregisterStateA(callbackId);
+    return rc;
+}
+
+extern "C" int lsoHookNpUnregisterStateCallbackForToolkit() {
+    deactivateStateCallbacks(2, 0);
+    int rc = -1;
+    if (g_trampolineNpUnregisterToolkit) rc = g_trampolineNpUnregisterToolkit();
+    return rc;
+}
+
+extern "C" int lsoHookNpRegisterNpReachabilityStateCallback(void* callback, void* userdata) {
+    int rc = -1;
+    if (g_trampolineNpRegisterReachability) {
+        rc = g_trampolineNpRegisterReachability(callback, userdata);
+    }
+    if (rc == 0) captureReachabilityCallback(callback, userdata);
+    logNpCall("sceNpRegisterNpReachabilityStateCallback rc", rc);
+    return rc;
+}
+
+extern "C" int lsoHookNpUnregisterNpReachabilityStateCallback() {
+    for (auto& entry : g_reachCallbacks) entry.active = false;
+    int rc = -1;
+    if (g_trampolineNpUnregisterReachability) rc = g_trampolineNpUnregisterReachability();
+    return rc;
+}
+
+extern "C" int lsoHookNpCheckCallback() {
+    int rc = 0;
+    if (g_trampolineNpCheckCallback) rc = g_trampolineNpCheckCallback();
+    // Deliver the synthetic SignedIn/Reachable events on the game's own
+    // thread, exactly where the real stack delivers state transitions.
+    firePendingNpCallbacks();
+    logNpCall("sceNpCheckCallback rc", rc);
+    return rc;
+}
+
+extern "C" int lsoHookNpCheckCallbackForLib() {
+    int rc = 0;
+    if (g_trampolineNpCheckCallbackForLib) rc = g_trampolineNpCheckCallbackForLib();
+    firePendingNpCallbacks();
+    logNpCall("sceNpCheckCallbackForLib rc", rc);
+    return rc;
+}
+
+bool g_installedNpRegisterState = false;
+bool g_installedNpRegisterStateA = false;
+bool g_installedNpRegisterToolkit = false;
+bool g_installedNpUnregisterState = false;
+bool g_installedNpUnregisterStateA = false;
+bool g_installedNpUnregisterToolkit = false;
+bool g_installedNpRegisterReachability = false;
+bool g_installedNpUnregisterReachability = false;
+bool g_installedNpCheckCallback = false;
+bool g_installedNpCheckCallbackForLib = false;
+bool g_installedNpIsPlusMember = false;
+bool g_installedNpGetNpId = false;
+bool g_installedNpCheckReachability = false;
+
+void installNpCallbackHooks(void* registerState, void* registerStateA, void* registerToolkit,
+                            void* unregisterState, void* unregisterStateA, void* unregisterToolkit,
+                            void* registerReachability, void* unregisterReachability,
+                            void* checkCallback, void* checkCallbackForLib,
+                            void* isPlusMember, void* getNpId, void* checkReachability) {
+    if (registerState && !g_installedNpRegisterState) {
+        void* trampoline = installDetour(registerState,
+                                         reinterpret_cast<void*>(&lsoHookNpRegisterStateCallback),
+                                         "sceNpRegisterStateCallback");
+        if (trampoline) {
+            g_trampolineNpRegisterState = reinterpret_cast<NpRegisterCallbackFn>(trampoline);
+            g_installedNpRegisterState = true;
+        }
+    }
+    if (registerStateA && !g_installedNpRegisterStateA) {
+        void* trampoline = installDetour(registerStateA,
+                                         reinterpret_cast<void*>(&lsoHookNpRegisterStateCallbackA),
+                                         "sceNpRegisterStateCallbackA");
+        if (trampoline) {
+            g_trampolineNpRegisterStateA = reinterpret_cast<NpRegisterCallbackFn>(trampoline);
+            g_installedNpRegisterStateA = true;
+        }
+    }
+    if (registerToolkit && !g_installedNpRegisterToolkit) {
+        void* trampoline = installDetour(registerToolkit,
+                                         reinterpret_cast<void*>(&lsoHookNpRegisterStateCallbackForToolkit),
+                                         "sceNpRegisterStateCallbackForToolkit");
+        if (trampoline) {
+            g_trampolineNpRegisterToolkit = reinterpret_cast<NpRegisterCallbackFn>(trampoline);
+            g_installedNpRegisterToolkit = true;
+        }
+    }
+    if (unregisterState && !g_installedNpUnregisterState) {
+        void* trampoline = installDetour(unregisterState,
+                                         reinterpret_cast<void*>(&lsoHookNpUnregisterStateCallback),
+                                         "sceNpUnregisterStateCallback");
+        if (trampoline) {
+            g_trampolineNpUnregisterState = reinterpret_cast<NpUnregisterCallbackFn>(trampoline);
+            g_installedNpUnregisterState = true;
+        }
+    }
+    if (unregisterStateA && !g_installedNpUnregisterStateA) {
+        void* trampoline = installDetour(unregisterStateA,
+                                         reinterpret_cast<void*>(&lsoHookNpUnregisterStateCallbackA),
+                                         "sceNpUnregisterStateCallbackA");
+        if (trampoline) {
+            g_trampolineNpUnregisterStateA = reinterpret_cast<NpUnregisterCallbackAFn>(trampoline);
+            g_installedNpUnregisterStateA = true;
+        }
+    }
+    if (unregisterToolkit && !g_installedNpUnregisterToolkit) {
+        void* trampoline = installDetour(unregisterToolkit,
+                                         reinterpret_cast<void*>(&lsoHookNpUnregisterStateCallbackForToolkit),
+                                         "sceNpUnregisterStateCallbackForToolkit");
+        if (trampoline) {
+            g_trampolineNpUnregisterToolkit = reinterpret_cast<NpUnregisterCallbackFn>(trampoline);
+            g_installedNpUnregisterToolkit = true;
+        }
+    }
+    if (registerReachability && !g_installedNpRegisterReachability) {
+        void* trampoline = installDetour(registerReachability,
+                                         reinterpret_cast<void*>(&lsoHookNpRegisterNpReachabilityStateCallback),
+                                         "sceNpRegisterNpReachabilityStateCallback");
+        if (trampoline) {
+            g_trampolineNpRegisterReachability = reinterpret_cast<NpRegisterCallbackFn>(trampoline);
+            g_installedNpRegisterReachability = true;
+        }
+    }
+    if (unregisterReachability && !g_installedNpUnregisterReachability) {
+        void* trampoline = installDetour(unregisterReachability,
+                                         reinterpret_cast<void*>(&lsoHookNpUnregisterNpReachabilityStateCallback),
+                                         "sceNpUnregisterNpReachabilityStateCallback");
+        if (trampoline) {
+            g_trampolineNpUnregisterReachability = reinterpret_cast<NpUnregisterCallbackFn>(trampoline);
+            g_installedNpUnregisterReachability = true;
+        }
+    }
+    if (checkCallback && !g_installedNpCheckCallback) {
+        void* trampoline = installDetour(checkCallback,
+                                         reinterpret_cast<void*>(&lsoHookNpCheckCallback),
+                                         "sceNpCheckCallback");
+        if (trampoline) {
+            g_trampolineNpCheckCallback = reinterpret_cast<NpCheckCallbackFn>(trampoline);
+            g_installedNpCheckCallback = true;
+        }
+    }
+    if (checkCallbackForLib && !g_installedNpCheckCallbackForLib) {
+        void* trampoline = installDetour(checkCallbackForLib,
+                                         reinterpret_cast<void*>(&lsoHookNpCheckCallbackForLib),
+                                         "sceNpCheckCallbackForLib");
+        if (trampoline) {
+            g_trampolineNpCheckCallbackForLib = reinterpret_cast<NpCheckCallbackFn>(trampoline);
+            g_installedNpCheckCallbackForLib = true;
+        }
+    }
+    if (isPlusMember && !g_installedNpIsPlusMember) {
+        void* trampoline = installDetour(isPlusMember,
+                                         reinterpret_cast<void*>(&lsoHookNpIsPlusMember),
+                                         "sceNpIsPlusMember");
+        if (trampoline) {
+            g_trampolineNpIsPlusMember = reinterpret_cast<NpIsPlusMemberFn>(trampoline);
+            g_installedNpIsPlusMember = true;
+        }
+    }
+    if (getNpId && !g_installedNpGetNpId) {
+        void* trampoline = installDetour(getNpId,
+                                         reinterpret_cast<void*>(&lsoHookNpGetNpId),
+                                         "sceNpGetNpId");
+        if (trampoline) {
+            g_trampolineNpGetNpId = reinterpret_cast<NpGetNpIdFn>(trampoline);
+            g_installedNpGetNpId = true;
+        }
+    }
+    if (checkReachability && !g_installedNpCheckReachability) {
+        void* trampoline = installDetour(checkReachability,
+                                         reinterpret_cast<void*>(&lsoHookNpCheckNpReachability),
+                                         "sceNpCheckNpReachability");
+        if (trampoline) {
+            g_trampolineNpCheckReachability = reinterpret_cast<NpCheckReqUserFn>(trampoline);
+            g_installedNpCheckReachability = true;
+        }
+    }
 }
 
 bool g_installedNpGetState = false;

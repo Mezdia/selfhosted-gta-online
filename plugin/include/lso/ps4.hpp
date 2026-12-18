@@ -72,6 +72,17 @@ void installNpHooks(void* getState, void* getNpReachabilityState, void* hasSigne
                     void* getAccountIdA, void* getOnlineId,
                     void* managerIntGetSigninState, void* checkNpAvailabilityA,
                     void* managerIntGetPlusMemberTypeNB);
+
+// NP state-callback delivery: games learn sign-in transitions from
+// callbacks fired inside sceNpCheckCallback, not from polling. These
+// hooks capture each registration and deliver one synthetic
+// SignedIn/Reachable event from the game's own CheckCallback call;
+// sceNpIsPlusMember / sceNpGetNpId / async reachability are forced too.
+void installNpCallbackHooks(void* registerState, void* registerStateA, void* registerToolkit,
+                            void* unregisterState, void* unregisterStateA, void* unregisterToolkit,
+                            void* registerReachability, void* unregisterReachability,
+                            void* checkCallback, void* checkCallbackForLib,
+                            void* isPlusMember, void* getNpId, void* checkReachability);
 std::string consoleId();
 
 void log(const std::string& message);
