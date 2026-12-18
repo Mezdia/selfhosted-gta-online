@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <string>
 
 namespace lso::ps4 {
@@ -267,10 +268,27 @@ void logHost(const char* label, const char* value) {
 
 } // namespace
 
+bool endsWithPlaystation(const char* hostname) {
+    static const char kSuffix[] = "playstation.net";
+    const int suffixLen = static_cast<int>(sizeof(kSuffix) - 1);
+    int length = 0;
+    if (!hostname) return false;
+    while (hostname[length] != '\0') ++length;
+    if (length < suffixLen) return false;
+    for (int i = 0; i < suffixLen; ++i) {
+        if (lowerAscii(hostname[length - suffixLen + i]) != kSuffix[i]) return false;
+    }
+    return true;
+}
+
 extern "C" int lsoHookResolverNtoa(int rid, const char* hostname, void* addr, int timeout, int retry, int flags) {
     // Redirect every *.rockstargames.com lookup to the loopback so any ROS or
     // download host the literal patch list missed still reaches our server.
-    if (hostname && reinterpret_cast<std::uintptr_t>(hostname) >= 0x10000 && endsWithRockstar(hostname)) {
+    // PlayStation Network hosts resolve locally too: no DNS stall on an
+    // offline console, and the NP status hooks answer the sign-in/Plus
+    // questions such lookups would otherwise gate on.
+    if (hostname && reinterpret_cast<std::uintptr_t>(hostname) >= 0x10000 &&
+        (endsWithRockstar(hostname) || endsWithPlaystation(hostname))) {
         if (addr) {
             auto* bytes = static_cast<std::uint8_t*>(addr);
             bytes[0] = 127; bytes[1] = 0; bytes[2] = 0; bytes[3] = 1;
@@ -528,6 +546,311 @@ void installRawNetHooks(void* libcSend, void* libcConnect) {
         if (trampoline) {
             g_trampolineLibcConnect = reinterpret_cast<LibcConnectFn>(trampoline);
             g_installedLibcConnect = true;
+        }
+    }
+}
+
+// ---- NP status gates (PSN sign-in state / reachability / Plus) ----
+//
+// GTA V gates GTA Online on PlayStation Network state before the first ROS
+// call: the NP manager state machine must read SignedIn and Reachable, and
+// the PS Plus entitlement check must authorize. On a jailbroken/offline
+// console the real services answer SignedOut/Unavailable/not-a-member and
+// the game refuses to start the online flow no matter what the ROS server
+// says — this was the "still needs to go online" wall. The functions below
+// are the exact SDK boundary the game consults (libSceNpManager); forcing
+// their out-parameters is the hook equivalent of the old plugin's
+// is_safe_to_progress byte patch, without needing a validated eboot
+// pattern. Signatures/enums verified against the OpenOrbis headers and the
+// shadPS4/AnyPS5 libSceNpManager references:
+//   sceNpGetState(int userId, uint32_t* state)              SignedIn = 2
+//   sceNpGetNpReachabilityState(int userId, uint32_t*)      Reachable = 2
+//   sceNpHasSignedUp(int userId, bool* hasSignedUp)         -> true
+//   sceNpCheckPlus(reqId, param, result)                    result[0]=authorized
+//   sceNpPollAsync / sceNpWaitAsync(reqId, int* result)     (forced reqIds)
+//   sceNpGetAccountIdA(int userId, uint64_t* accountId)     (fallback if 0)
+//   sceNpGetOnlineId(int userId, void* orbisNpOnlineId20B)  (fallback if err)
+//   sceNpManagerIntGetSigninState(int userId, uint32_t*)    SignedIn = 2
+namespace {
+
+using NpGetStateFn = int (*)(int userId, uint32_t* state);
+using NpHasSignedUpFn = int (*)(int userId, bool* hasSignedUp);
+using NpCheckPlusFn = int (*)(int reqId, const void* param, void* result);
+using NpPollAsyncFn = int (*)(int reqId, int* result);
+using NpGetAccountIdAFn = int (*)(int userId, uint64_t* accountId);
+using NpGetOnlineIdFn = int (*)(int userId, void* onlineId);
+using NpCheckAvailabilityAFn = int (*)(int32_t flags, int32_t userId);
+using NpIntGetPlusMemberTypeNBFn = int (*)(int userId, uint32_t* memberType);
+
+NpGetStateFn g_trampolineNpGetState = nullptr;
+NpGetStateFn g_trampolineNpGetReachability = nullptr;
+NpHasSignedUpFn g_trampolineNpHasSignedUp = nullptr;
+NpCheckPlusFn g_trampolineNpCheckPlus = nullptr;
+NpPollAsyncFn g_trampolineNpPollAsync = nullptr;
+NpPollAsyncFn g_trampolineNpWaitAsync = nullptr;
+NpGetAccountIdAFn g_trampolineNpGetAccountIdA = nullptr;
+NpGetOnlineIdFn g_trampolineNpGetOnlineId = nullptr;
+NpGetStateFn g_trampolineNpIntGetSigninState = nullptr;
+NpCheckAvailabilityAFn g_trampolineNpCheckAvailabilityA = nullptr;
+NpIntGetPlusMemberTypeNBFn g_trampolineNpIntGetPlusMemberTypeNB = nullptr;
+
+// ReqIds whose CheckPlus we answered locally; their Poll/Wait complete
+// synchronously instead of waiting on a network request that never ran.
+int g_forcedPlusReqIds[16] = {};
+int g_forcedPlusCount = 0;
+
+bool wasForcedPlusRequest(int reqId) {
+    for (int i = 0; i < g_forcedPlusCount && i < 16; ++i) {
+        if (g_forcedPlusReqIds[i] == reqId) return true;
+    }
+    return false;
+}
+
+void noteForcedPlusRequest(int reqId) {
+    if (wasForcedPlusRequest(reqId)) return;
+    if (g_forcedPlusCount < 16) g_forcedPlusReqIds[g_forcedPlusCount++] = reqId;
+}
+
+void logNpCall(const char* name, int value) {
+    static std::map<std::string, int> shown;
+    if (++shown[name] <= 3) {
+        log(std::string("np ") + name + " value=" + std::to_string(value));
+    }
+}
+
+} // namespace
+
+extern "C" int lsoHookNpGetState(int userId, uint32_t* state) {
+    int rc = -1;
+    if (g_trampolineNpGetState) rc = g_trampolineNpGetState(userId, state);
+    if (state) *state = 2; // ORBIS_NP_STATE_SIGNED_IN
+    logNpCall("sceNpGetState", rc);
+    return 0;
+}
+
+extern "C" int lsoHookNpGetNpReachabilityState(int userId, uint32_t* state) {
+    int rc = -1;
+    if (g_trampolineNpGetReachability) rc = g_trampolineNpGetReachability(userId, state);
+    if (state) *state = 2; // ORBIS_NP_REACHABILITY_REACHABLE
+    logNpCall("sceNpGetNpReachabilityState", rc);
+    return 0;
+}
+
+extern "C" int lsoHookNpHasSignedUp(int userId, bool* hasSignedUp) {
+    int rc = -1;
+    if (g_trampolineNpHasSignedUp) rc = g_trampolineNpHasSignedUp(userId, hasSignedUp);
+    if (hasSignedUp) *hasSignedUp = true;
+    logNpCall("sceNpHasSignedUp", rc);
+    return 0;
+}
+
+extern "C" int lsoHookNpManagerIntGetSigninState(int userId, uint32_t* state) {
+    int rc = -1;
+    if (g_trampolineNpIntGetSigninState) rc = g_trampolineNpIntGetSigninState(userId, state);
+    if (state) *state = 2; // signed in
+    logNpCall("sceNpManagerIntGetSigninState", rc);
+    return 0;
+}
+
+extern "C" int lsoHookNpCheckPlus(int reqId, const void* param, void* result) {
+    // The entitlement answer the game gates on: OrbisNpCheckPlusResult's
+    // first byte is `authorized`. Filling it locally (and completing the
+    // async pair below) makes the Plus check pass with no PSN round-trip;
+    // the real request is never issued.
+    (void)param;
+    if (result && reinterpret_cast<std::uintptr_t>(result) >= 0x10000) {
+        static_cast<uint8_t*>(result)[0] = 1;
+    }
+    noteForcedPlusRequest(reqId);
+    logNpCall("sceNpCheckPlus forced-authorized reqId", reqId);
+    return 0;
+}
+
+extern "C" int lsoHookNpPollAsync(int reqId, int* result) {
+    if (wasForcedPlusRequest(reqId)) {
+        if (result) *result = 0;
+        return 0;
+    }
+    logNpCall("sceNpPollAsync passthrough reqId", reqId);
+    if (!g_trampolineNpPollAsync) return -1;
+    return g_trampolineNpPollAsync(reqId, result);
+}
+
+extern "C" int lsoHookNpWaitAsync(int reqId, int* result) {
+    if (wasForcedPlusRequest(reqId)) {
+        if (result) *result = 0;
+        return 0;
+    }
+    logNpCall("sceNpWaitAsync passthrough reqId", reqId);
+    if (!g_trampolineNpWaitAsync) return -1;
+    return g_trampolineNpWaitAsync(reqId, result);
+}
+
+extern "C" int lsoHookNpGetAccountIdA(int userId, uint64_t* accountId) {
+    int rc = -1;
+    if (g_trampolineNpGetAccountIdA) rc = g_trampolineNpGetAccountIdA(userId, accountId);
+    // Offline/jailbroken profiles have no NP account id; the ROS ticket
+    // flow needs a stable nonzero identity, so substitute a local one
+    // only when the real call failed to produce one.
+    if (accountId && (rc != 0 || *accountId == 0)) {
+        *accountId = 0x4C534F4C4F43414CULL; // "LSOLOCAL"
+        rc = 0;
+    }
+    logNpCall("sceNpGetAccountIdA rc", rc);
+    return rc;
+}
+
+extern "C" int lsoHookNpGetOnlineId(int userId, void* onlineId) {
+    int rc = -1;
+    if (g_trampolineNpGetOnlineId) rc = g_trampolineNpGetOnlineId(userId, onlineId);
+    if (rc != 0 && onlineId && reinterpret_cast<std::uintptr_t>(onlineId) >= 0x10000) {
+        // OrbisNpOnlineId: char data[16], char term, uint8 pad[3].
+        auto* bytes = static_cast<uint8_t*>(onlineId);
+        for (int i = 0; i < 20; ++i) bytes[i] = 0;
+        const char* name = "LSO_Player";
+        for (int i = 0; name[i] != '\0' && i < 16; ++i) bytes[i] = static_cast<uint8_t>(name[i]);
+        rc = 0;
+    }
+    logNpCall("sceNpGetOnlineId rc", rc);
+    return rc;
+}
+
+// Diagnostic-only: passthrough with call logging until the on-console log
+// shows which value the game acts on (availability/member-type semantics
+// are not pinned by the bundled headers).
+extern "C" int lsoHookNpCheckNpAvailabilityA(int32_t flags, int32_t userId) {
+    int rc = -1;
+    if (g_trampolineNpCheckAvailabilityA) rc = g_trampolineNpCheckAvailabilityA(flags, userId);
+    logNpCall("sceNpCheckNpAvailabilityA rc", rc);
+    return rc;
+}
+
+extern "C" int lsoHookNpManagerIntGetPlusMemberTypeNB(int userId, uint32_t* memberType) {
+    int rc = -1;
+    if (g_trampolineNpIntGetPlusMemberTypeNB) {
+        rc = g_trampolineNpIntGetPlusMemberTypeNB(userId, memberType);
+    }
+    logNpCall("sceNpManagerIntGetPlusMemberTypeNB type",
+              memberType ? static_cast<int>(*memberType) : -1);
+    return rc;
+}
+
+bool g_installedNpGetState = false;
+bool g_installedNpGetReachability = false;
+bool g_installedNpHasSignedUp = false;
+bool g_installedNpCheckPlus = false;
+bool g_installedNpPollAsync = false;
+bool g_installedNpWaitAsync = false;
+bool g_installedNpGetAccountIdA = false;
+bool g_installedNpGetOnlineId = false;
+bool g_installedNpIntGetSigninState = false;
+bool g_installedNpCheckAvailabilityA = false;
+bool g_installedNpIntGetPlusMemberTypeNB = false;
+
+void installNpHooks(void* getState, void* getNpReachabilityState, void* hasSignedUp,
+                    void* checkPlus, void* pollAsync, void* waitAsync,
+                    void* getAccountIdA, void* getOnlineId,
+                    void* managerIntGetSigninState, void* checkNpAvailabilityA,
+                    void* managerIntGetPlusMemberTypeNB) {
+    if (getState && !g_installedNpGetState) {
+        void* trampoline = installDetour(getState,
+                                         reinterpret_cast<void*>(&lsoHookNpGetState),
+                                         "sceNpGetState");
+        if (trampoline) {
+            g_trampolineNpGetState = reinterpret_cast<NpGetStateFn>(trampoline);
+            g_installedNpGetState = true;
+        }
+    }
+    if (getNpReachabilityState && !g_installedNpGetReachability) {
+        void* trampoline = installDetour(getNpReachabilityState,
+                                         reinterpret_cast<void*>(&lsoHookNpGetNpReachabilityState),
+                                         "sceNpGetNpReachabilityState");
+        if (trampoline) {
+            g_trampolineNpGetReachability = reinterpret_cast<NpGetStateFn>(trampoline);
+            g_installedNpGetReachability = true;
+        }
+    }
+    if (hasSignedUp && !g_installedNpHasSignedUp) {
+        void* trampoline = installDetour(hasSignedUp,
+                                         reinterpret_cast<void*>(&lsoHookNpHasSignedUp),
+                                         "sceNpHasSignedUp");
+        if (trampoline) {
+            g_trampolineNpHasSignedUp = reinterpret_cast<NpHasSignedUpFn>(trampoline);
+            g_installedNpHasSignedUp = true;
+        }
+    }
+    if (checkPlus && !g_installedNpCheckPlus) {
+        void* trampoline = installDetour(checkPlus,
+                                         reinterpret_cast<void*>(&lsoHookNpCheckPlus),
+                                         "sceNpCheckPlus");
+        // The trampoline is kept for symmetry/logging; the hook itself
+        // never calls it (the real request would hit the network).
+        if (trampoline) {
+            g_trampolineNpCheckPlus = reinterpret_cast<NpCheckPlusFn>(trampoline);
+            g_installedNpCheckPlus = true;
+        }
+    }
+    if (pollAsync && !g_installedNpPollAsync) {
+        void* trampoline = installDetour(pollAsync,
+                                         reinterpret_cast<void*>(&lsoHookNpPollAsync),
+                                         "sceNpPollAsync");
+        if (trampoline) {
+            g_trampolineNpPollAsync = reinterpret_cast<NpPollAsyncFn>(trampoline);
+            g_installedNpPollAsync = true;
+        }
+    }
+    if (waitAsync && !g_installedNpWaitAsync) {
+        void* trampoline = installDetour(waitAsync,
+                                         reinterpret_cast<void*>(&lsoHookNpWaitAsync),
+                                         "sceNpWaitAsync");
+        if (trampoline) {
+            g_trampolineNpWaitAsync = reinterpret_cast<NpPollAsyncFn>(trampoline);
+            g_installedNpWaitAsync = true;
+        }
+    }
+    if (getAccountIdA && !g_installedNpGetAccountIdA) {
+        void* trampoline = installDetour(getAccountIdA,
+                                         reinterpret_cast<void*>(&lsoHookNpGetAccountIdA),
+                                         "sceNpGetAccountIdA");
+        if (trampoline) {
+            g_trampolineNpGetAccountIdA = reinterpret_cast<NpGetAccountIdAFn>(trampoline);
+            g_installedNpGetAccountIdA = true;
+        }
+    }
+    if (getOnlineId && !g_installedNpGetOnlineId) {
+        void* trampoline = installDetour(getOnlineId,
+                                         reinterpret_cast<void*>(&lsoHookNpGetOnlineId),
+                                         "sceNpGetOnlineId");
+        if (trampoline) {
+            g_trampolineNpGetOnlineId = reinterpret_cast<NpGetOnlineIdFn>(trampoline);
+            g_installedNpGetOnlineId = true;
+        }
+    }
+    if (managerIntGetSigninState && !g_installedNpIntGetSigninState) {
+        void* trampoline = installDetour(managerIntGetSigninState,
+                                         reinterpret_cast<void*>(&lsoHookNpManagerIntGetSigninState),
+                                         "sceNpManagerIntGetSigninState");
+        if (trampoline) {
+            g_trampolineNpIntGetSigninState = reinterpret_cast<NpGetStateFn>(trampoline);
+            g_installedNpIntGetSigninState = true;
+        }
+    }
+    if (checkNpAvailabilityA && !g_installedNpCheckAvailabilityA) {
+        void* trampoline = installDetour(checkNpAvailabilityA,
+                                         reinterpret_cast<void*>(&lsoHookNpCheckNpAvailabilityA),
+                                         "sceNpCheckNpAvailabilityA");
+        if (trampoline) {
+            g_trampolineNpCheckAvailabilityA = reinterpret_cast<NpCheckAvailabilityAFn>(trampoline);
+            g_installedNpCheckAvailabilityA = true;
+        }
+    }
+    if (managerIntGetPlusMemberTypeNB && !g_installedNpIntGetPlusMemberTypeNB) {
+        void* trampoline = installDetour(managerIntGetPlusMemberTypeNB,
+                                         reinterpret_cast<void*>(&lsoHookNpManagerIntGetPlusMemberTypeNB),
+                                         "sceNpManagerIntGetPlusMemberTypeNB");
+        if (trampoline) {
+            g_trampolineNpIntGetPlusMemberTypeNB = reinterpret_cast<NpIntGetPlusMemberTypeNBFn>(trampoline);
+            g_installedNpIntGetPlusMemberTypeNB = true;
         }
     }
 }

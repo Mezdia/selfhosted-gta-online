@@ -60,6 +60,18 @@ void installSocketHooks(void* resolverMultiRecords, void* netConnect);
 // P1: hook libc-level send/connect (the game's custom transport) to capture
 // the exact HTTP request line + Host header of every outbound request.
 void installRawNetHooks(void* libcSend, void* libcConnect);
+
+// NP status gates: force the PSN sign-in state / reachability / Plus
+// entitlement answers the game consults before starting the online flow
+// (sceNpGetState -> SignedIn, reachability -> Reachable, sceNpCheckPlus ->
+// authorized), with identity fallbacks when the offline profile has no NP
+// account. This is the hook-level equivalent of patching the game's
+// is_safe_to_progress gate: no PSN session is ever required.
+void installNpHooks(void* getState, void* getNpReachabilityState, void* hasSignedUp,
+                    void* checkPlus, void* pollAsync, void* waitAsync,
+                    void* getAccountIdA, void* getOnlineId,
+                    void* managerIntGetSigninState, void* checkNpAvailabilityA,
+                    void* managerIntGetPlusMemberTypeNB);
 std::string consoleId();
 
 void log(const std::string& message);

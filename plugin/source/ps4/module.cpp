@@ -465,7 +465,7 @@ void* bootThread(void*) {
     lso::ps4::logRaw("[boot] thread entered");
     // Build marker: bump the letter on every console upload so the log
     // proves which binary actually ran (the PRX size alone does not).
-    lso::ps4::logRaw("[boot] build lso-20261115v (url/connect redirect hooks + shrink patches + local ticket)");
+    lso::ps4::logRaw("[boot] build lso-20261115w (np signin/plus hooks + url/connect redirect + shrink patches + local ticket)");
 
     // Primitive probes, each bracketed by allocation-free markers: if any
     // libc/libc++ primitive is unusable in the game process the log names

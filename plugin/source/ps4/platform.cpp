@@ -22,6 +22,14 @@ std::atomic<int> g_localServerPort{80};
 // Set once the networking modules were found and the hooks installed, so
 // the boot poller and the first-connection trigger share one arming.
 std::atomic<int> g_hooksArmed{0};
+// Set once libSceNpManager was found and the NP status hooks installed.
+// Tracked separately: the game loads the NP stack later than libSceHttp,
+// and arming is only complete when both layers are in.
+std::atomic<int> g_npArmed{0};
+// The verbose inventory runs once; later armHooks(true) calls (every HTTP
+// connection) downgrade to quiet so they cannot spam the boot log while
+// the NP module is still loading.
+std::atomic<int> g_verboseInventoried{0};
 } // namespace
 
 void setLocalServerPort(int port) {
@@ -114,7 +122,8 @@ std::vector<ModuleRange> findGameModuleSegments() {
 }
 
 bool armHooks(bool verbose) {
-    if (g_hooksArmed.load() != 0) return true;
+    if (g_hooksArmed.load() != 0 && g_npArmed.load() != 0) return true;
+    if (verbose && g_verboseInventoried.exchange(1) != 0) verbose = false;
     // Shadow the namespace logger so the boot poller can retry quietly
     // while the game's networking modules are still loading; only the
     // first-connection trigger (verbose) narrates the full inventory.
@@ -137,6 +146,7 @@ bool armHooks(bool verbose) {
     int32_t netHandle = -1;
     int32_t libcHandle = -1;
     int32_t kernelHandle = -1;
+    int32_t npHandle = -1;
     for (std::size_t index = 0; index < count && index < 256; ++index) {
         OrbisKernelModuleInfo info{};
         info.size = sizeof(info);
@@ -146,7 +156,8 @@ bool armHooks(bool verbose) {
                                  std::strstr(info.name, "libSceHttp") != nullptr ||
                                  std::strstr(info.name, "libSceNet") != nullptr ||
                                  std::strstr(info.name, "libSceSsl") != nullptr ||
-                                 std::strstr(info.name, "libSceSysmodule") != nullptr;
+                                 std::strstr(info.name, "libSceSysmodule") != nullptr ||
+                                 std::strstr(info.name, "NpManager") != nullptr;
         if (interesting) {
             log(std::string("module: ") + info.name + " segs=" + std::to_string(info.segmentCount));
             for (std::uint32_t s = 0; s < info.segmentCount && s < 4; ++s) {
@@ -167,6 +178,9 @@ bool armHooks(bool verbose) {
         }
         if (kernelHandle < 0 && std::strstr(info.name, "libkernel") != nullptr) {
             kernelHandle = handles[index];
+        }
+        if (npHandle < 0 && std::strstr(info.name, "NpManager") != nullptr) {
+            npHandle = handles[index];
         }
     }
 
@@ -265,11 +279,45 @@ bool armHooks(bool verbose) {
     logTag("libc send", static_cast<long>(reinterpret_cast<std::uintptr_t>(libcSend)));
     logTag("libc connect", static_cast<long>(reinterpret_cast<std::uintptr_t>(libcConnect)));
     installRawNetHooks(libcSend, libcConnect);
-
-    // The networking modules are present and every resolvable hook has
-    // been (attempted-)installed; stop the boot poller.
     g_hooksArmed.store(1);
-    return true;
+
+    // NP status gates: the game consults libSceNpManager for sign-in
+    // state, reachability and Plus entitlement before the online flow;
+    // resolve those exports and arm the forcing hooks (hooks.cpp).
+    if (npHandle >= 0 && g_npArmed.load() == 0) {
+        static const char* const kNpSymbols[] = {
+            "sceNpGetState",
+            "sceNpGetNpReachabilityState",
+            "sceNpHasSignedUp",
+            "sceNpCheckPlus",
+            "sceNpPollAsync",
+            "sceNpWaitAsync",
+            "sceNpGetAccountIdA",
+            "sceNpGetOnlineId",
+            "sceNpManagerIntGetSigninState",
+            "sceNpCheckNpAvailabilityA",
+            "sceNpManagerIntGetPlusMemberTypeNB",
+        };
+        void* npAddr[11] = {};
+        for (int i = 0; i < 11; ++i) {
+            const int rc = sceKernelDlsym(npHandle, kNpSymbols[i], &npAddr[i]);
+            if (rc == 0 && npAddr[i]) {
+                logTag((std::string("np ") + kNpSymbols[i]).c_str(),
+                       static_cast<long>(reinterpret_cast<std::uintptr_t>(npAddr[i])));
+            } else {
+                log(std::string("dlsym failed np ") + kNpSymbols[i] + " rc=" + std::to_string(rc));
+            }
+        }
+        installNpHooks(npAddr[0], npAddr[1], npAddr[2], npAddr[3], npAddr[4], npAddr[5],
+                       npAddr[6], npAddr[7], npAddr[8], npAddr[9], npAddr[10]);
+        g_npArmed.store(1);
+    } else if (npHandle < 0) {
+        log("libSceNpManager: not loaded yet");
+    }
+
+    // Armed only when both layers are in; the boot poller keeps retrying
+    // (quietly, installs are once-only) until the NP stack appears.
+    return g_npArmed.load() != 0;
 }
 
 void logModuleInventory() {
