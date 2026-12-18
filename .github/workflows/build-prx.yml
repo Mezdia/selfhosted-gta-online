@@ -50,7 +50,7 @@ jobs:
         run: |
           cmake -S plugin -B plugin/build-ps4 \
             -DLSO_BUILD_PS4=ON -DLSO_BUILD_TESTS=OFF \
-            -DCMAKE_TOOLCHAIN_FILE=plugin/cmake/ps4-toolchain.cmake
+            -DCMAKE_TOOLCHAIN_FILE="${{ github.workspace }}/plugin/cmake/ps4-toolchain.cmake"
 
       - name: Build
         run: cmake --build plugin/build-ps4 -j"$(nproc)"

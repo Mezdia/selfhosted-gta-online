@@ -13,6 +13,10 @@
 #elif defined(_WIN32)
 #include <direct.h>
 #endif
+// POSIX mkdir() declaration for the host branch of writeStatsFile below
+// (saves.cpp/ugc.cpp include it the same way; without it the Linux host
+// build fails with "'mkdir' was not declared in this scope").
+#include <sys/stat.h>
 
 #include <cstdio>
 #include <cstdlib>
