@@ -83,6 +83,19 @@ void installNpCallbackHooks(void* registerState, void* registerStateA, void* reg
                             void* registerReachability, void* unregisterReachability,
                             void* checkCallback, void* checkCallbackForLib,
                             void* isPlusMember, void* getNpId, void* checkReachability);
+
+// NP authorization codes (libSceNpAuth): the ROS ticket needs a PSN auth
+// code; answer locally with the LSO-LOCAL-AUTH sentinel the embedded
+// server recognizes (authNp.cpp), so CreateTicketNp3 auto-issues offline.
+void installNpAuthHooks(void* createRequest, void* createAsyncRequest,
+                        void* getAuthorizationCode, void* getAuthorizationCodeA,
+                        void* getAuthorizationCodeV3, void* getIdToken, void* getIdTokenA,
+                        void* getIdTokenV3, void* pollAsync, void* waitAsync);
+
+// UserService sign-in (libSceUserService): synthetic LOGIN event for
+// GetEvent pollers and signed-in answers for direct sign-in queries.
+void installUserServiceHooks(void* getEvent, void* getSigninState, void* isLoggedIn,
+                             void* getNpAccountId);
 std::string consoleId();
 
 void log(const std::string& message);

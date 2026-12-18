@@ -236,7 +236,13 @@ void handleCreateTicketImpl(const RequestContext& context, Response& response) {
     const std::string gameVersion = ticketVersion(context);
     std::string userId;
 
-    if (!authCode.empty()) {
+    // The in-process NP-auth hook fills sceNpAuthGetAuthorizationCode
+    // results with this sentinel (hooks.cpp fillAuthCode); treat it like
+    // an empty code — the loopback-only auto-issue below applies. Any
+    // other non-empty code stays on the strict path.
+    const bool localSentinel = authCode == "LSO-LOCAL-AUTH";
+
+    if (!authCode.empty() && !localSentinel) {
         // Strict path (unchanged from the reference): a minted one-time
         // code bound to this console must validate. The presence/absence
         // of an issuer id only relaxes the console binding check inside

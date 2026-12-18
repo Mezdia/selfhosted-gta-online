@@ -73,6 +73,9 @@ std::size_t prologueInsnLength(const uint8_t* p) {
     // xor r32,r32 zeroing (thunk prefixes and prologue forms).
     if (p[0] >= 0x44 && p[0] <= 0x47 && p[1] == 0x31 && (p[2] & 0xC0) == 0xC0) return 3;
     if (p[0] == 0x31 && (p[1] & 0xC0) == 0xC0) return 2;
+    // mov r64/r32, imm32 (syscall stubs start this way: mov rax, __NR).
+    if (p[0] >= 0x48 && p[0] <= 0x4F && p[1] == 0xC7 && (p[2] & 0xF8) == 0xC0) return 7;
+    if (p[0] == 0xC7 && (p[1] & 0xF8) == 0xC0) return 6;
     return 0;
 }
 
@@ -1292,6 +1295,342 @@ void installNpHooks(void* getState, void* getNpReachabilityState, void* hasSigne
         if (trampoline) {
             g_trampolineNpIntGetPlusMemberTypeNB = reinterpret_cast<NpIntGetPlusMemberTypeNBFn>(trampoline);
             g_installedNpIntGetPlusMemberTypeNB = true;
+        }
+    }
+}
+
+// ---- NP auth codes (libSceNpAuth) + UserService sign-in ----
+//
+// The ROS ticket flow needs a PSN authorization code from
+// sceNpAuthGetAuthorizationCode{,A,V3}. Offline that call fails and the
+// game stops at its PSN login prompt before ever calling CreateTicketNp3
+// (on-console log build y: GetOnlineId + CheckCallback seen, zero ROS
+// traffic). Answer locally with a sentinel code the embedded server
+// recognizes and auto-issues against (authNp.cpp kLocalAuthSentinel);
+// Poll/Wait complete through the same forced-request set as CheckPlus.
+namespace {
+
+void fillAuthCode(void* authCode) {
+    if (!authCode || reinterpret_cast<std::uintptr_t>(authCode) < 0x10000) return;
+    // OrbisNpAuthorizationCode { char code[129]; u8 padding[7]; }
+    auto* bytes = static_cast<uint8_t*>(authCode);
+    for (int i = 0; i < 136; ++i) bytes[i] = 0;
+    const char* sentinel = "LSO-LOCAL-AUTH";
+    for (int i = 0; sentinel[i] != '\0' && i < 129; ++i) {
+        bytes[i] = static_cast<uint8_t>(sentinel[i]);
+    }
+}
+
+using NpAuthCreateRequestFn = int (*)(void);
+using NpAuthCreateAsyncRequestFn = int (*)(const void* param);
+using NpAuthGetCodeFn = int (*)(int32_t reqId, const void* param, void* authCode, int32_t* issuerId);
+using NpAuthGetCodeNoIssuerFn = int (*)(int32_t reqId, const void* param, void* authCode);
+using NpAuthGetTokenFn = int (*)(int32_t reqId, const void* param, void* idToken);
+using NpAuthPollFn = int (*)(int32_t reqId, int32_t* result);
+
+NpAuthCreateRequestFn g_trampolineNpAuthCreateRequest = nullptr;
+NpAuthCreateAsyncRequestFn g_trampolineNpAuthCreateAsyncRequest = nullptr;
+NpAuthGetCodeFn g_trampolineNpAuthGetCodeA = nullptr;
+NpAuthGetCodeFn g_trampolineNpAuthGetCodeV3 = nullptr;
+NpAuthGetCodeNoIssuerFn g_trampolineNpAuthGetCode = nullptr;
+NpAuthGetTokenFn g_trampolineNpAuthGetToken = nullptr;
+NpAuthGetTokenFn g_trampolineNpAuthGetTokenA = nullptr;
+NpAuthGetTokenFn g_trampolineNpAuthGetTokenV3 = nullptr;
+NpAuthPollFn g_trampolineNpAuthPollAsync = nullptr;
+NpAuthPollFn g_trampolineNpAuthWaitAsync = nullptr;
+
+} // namespace
+
+extern "C" int lsoHookNpAuthCreateRequest() {
+    logNpCall("sceNpAuthCreateRequest", 0);
+    if (!g_trampolineNpAuthCreateRequest) return -1;
+    return g_trampolineNpAuthCreateRequest();
+}
+
+extern "C" int lsoHookNpAuthCreateAsyncRequest(const void* param) {
+    logNpCall("sceNpAuthCreateAsyncRequest", 0);
+    if (!g_trampolineNpAuthCreateAsyncRequest) return -1;
+    return g_trampolineNpAuthCreateAsyncRequest(param);
+}
+
+extern "C" int lsoHookNpAuthGetAuthorizationCodeA(int32_t reqId, const void* param,
+                                                  void* authCode, int32_t* issuerId) {
+    (void)param;
+    fillAuthCode(authCode);
+    if (issuerId && reinterpret_cast<std::uintptr_t>(issuerId) >= 0x10000) *issuerId = 1;
+    noteForcedPlusRequest(reqId);
+    logNpCall("sceNpAuthGetAuthorizationCodeA forced reqId", reqId);
+    return 0;
+}
+
+extern "C" int lsoHookNpAuthGetAuthorizationCodeV3(int32_t reqId, const void* param,
+                                                   void* authCode, int32_t* issuerId) {
+    (void)param;
+    fillAuthCode(authCode);
+    if (issuerId && reinterpret_cast<std::uintptr_t>(issuerId) >= 0x10000) *issuerId = 1;
+    noteForcedPlusRequest(reqId);
+    logNpCall("sceNpAuthGetAuthorizationCodeV3 forced reqId", reqId);
+    return 0;
+}
+
+extern "C" int lsoHookNpAuthGetAuthorizationCode(int32_t reqId, const void* param, void* authCode) {
+    (void)param;
+    fillAuthCode(authCode);
+    noteForcedPlusRequest(reqId);
+    logNpCall("sceNpAuthGetAuthorizationCode forced reqId", reqId);
+    return 0;
+}
+
+extern "C" int lsoHookNpAuthGetIdToken(int32_t reqId, const void* param, void* idToken) {
+    (void)param;
+    if (idToken && reinterpret_cast<std::uintptr_t>(idToken) >= 0x10000) {
+        auto* bytes = static_cast<uint8_t*>(idToken);
+        for (int i = 0; i < 4104; ++i) bytes[i] = 0; // OrbisNpIdToken { char token[4097]; pad[7] }
+        const char* token = "LSO-LOCAL-TOKEN";
+        for (int i = 0; token[i] != '\0' && i < 4097; ++i) bytes[i] = static_cast<uint8_t>(token[i]);
+    }
+    noteForcedPlusRequest(reqId);
+    logNpCall("sceNpAuthGetIdToken forced reqId", reqId);
+    return 0;
+}
+
+extern "C" int lsoHookNpAuthPollAsync(int32_t reqId, int32_t* result) {
+    if (wasForcedPlusRequest(reqId)) {
+        if (result) *result = 0;
+        return 0;
+    }
+    logNpCall("sceNpAuthPollAsync passthrough reqId", reqId);
+    if (!g_trampolineNpAuthPollAsync) return -1;
+    return g_trampolineNpPollAsync(reqId, result);
+}
+
+extern "C" int lsoHookNpAuthWaitAsync(int32_t reqId, int32_t* result) {
+    if (wasForcedPlusRequest(reqId)) {
+        if (result) *result = 0;
+        return 0;
+    }
+    logNpCall("sceNpAuthWaitAsync passthrough reqId", reqId);
+    if (!g_trampolineNpAuthWaitAsync) return -1;
+    return g_trampolineNpAuthWaitAsync(reqId, result);
+}
+
+bool g_installedNpAuthCreateRequest = false;
+bool g_installedNpAuthCreateAsyncRequest = false;
+bool g_installedNpAuthGetCode = false;
+bool g_installedNpAuthGetCodeA = false;
+bool g_installedNpAuthGetCodeV3 = false;
+bool g_installedNpAuthGetToken = false;
+bool g_installedNpAuthGetTokenA = false;
+bool g_installedNpAuthGetTokenV3 = false;
+bool g_installedNpAuthPollAsync = false;
+bool g_installedNpAuthWaitAsync = false;
+
+void installNpAuthHooks(void* createRequest, void* createAsyncRequest,
+                        void* getAuthorizationCode, void* getAuthorizationCodeA,
+                        void* getAuthorizationCodeV3, void* getIdToken, void* getIdTokenA,
+                        void* getIdTokenV3, void* pollAsync, void* waitAsync) {
+    if (createRequest && !g_installedNpAuthCreateRequest) {
+        void* trampoline = installDetour(createRequest,
+                                         reinterpret_cast<void*>(&lsoHookNpAuthCreateRequest),
+                                         "sceNpAuthCreateRequest");
+        if (trampoline) {
+            g_trampolineNpAuthCreateRequest = reinterpret_cast<NpAuthCreateRequestFn>(trampoline);
+            g_installedNpAuthCreateRequest = true;
+        }
+    }
+    if (createAsyncRequest && !g_installedNpAuthCreateAsyncRequest) {
+        void* trampoline = installDetour(createAsyncRequest,
+                                         reinterpret_cast<void*>(&lsoHookNpAuthCreateAsyncRequest),
+                                         "sceNpAuthCreateAsyncRequest");
+        if (trampoline) {
+            g_trampolineNpAuthCreateAsyncRequest = reinterpret_cast<NpAuthCreateAsyncRequestFn>(trampoline);
+            g_installedNpAuthCreateAsyncRequest = true;
+        }
+    }
+    if (getAuthorizationCode && !g_installedNpAuthGetCode) {
+        void* trampoline = installDetour(getAuthorizationCode,
+                                         reinterpret_cast<void*>(&lsoHookNpAuthGetAuthorizationCode),
+                                         "sceNpAuthGetAuthorizationCode");
+        if (trampoline) {
+            g_trampolineNpAuthGetCode = reinterpret_cast<NpAuthGetCodeNoIssuerFn>(trampoline);
+            g_installedNpAuthGetCode = true;
+        }
+    }
+    if (getAuthorizationCodeA && !g_installedNpAuthGetCodeA) {
+        void* trampoline = installDetour(getAuthorizationCodeA,
+                                         reinterpret_cast<void*>(&lsoHookNpAuthGetAuthorizationCodeA),
+                                         "sceNpAuthGetAuthorizationCodeA");
+        if (trampoline) {
+            g_trampolineNpAuthGetCodeA = reinterpret_cast<NpAuthGetCodeFn>(trampoline);
+            g_installedNpAuthGetCodeA = true;
+        }
+    }
+    if (getAuthorizationCodeV3 && !g_installedNpAuthGetCodeV3) {
+        void* trampoline = installDetour(getAuthorizationCodeV3,
+                                         reinterpret_cast<void*>(&lsoHookNpAuthGetAuthorizationCodeV3),
+                                         "sceNpAuthGetAuthorizationCodeV3");
+        if (trampoline) {
+            g_trampolineNpAuthGetCodeV3 = reinterpret_cast<NpAuthGetCodeFn>(trampoline);
+            g_installedNpAuthGetCodeV3 = true;
+        }
+    }
+    if (getIdToken && !g_installedNpAuthGetToken) {
+        void* trampoline = installDetour(getIdToken,
+                                         reinterpret_cast<void*>(&lsoHookNpAuthGetIdToken),
+                                         "sceNpAuthGetIdToken");
+        if (trampoline) {
+            g_trampolineNpAuthGetToken = reinterpret_cast<NpAuthGetTokenFn>(trampoline);
+            g_installedNpAuthGetToken = true;
+        }
+    }
+    if (getIdTokenA && !g_installedNpAuthGetTokenA) {
+        void* trampoline = installDetour(getIdTokenA,
+                                         reinterpret_cast<void*>(&lsoHookNpAuthGetIdToken),
+                                         "sceNpAuthGetIdTokenA");
+        if (trampoline) {
+            g_trampolineNpAuthGetTokenA = reinterpret_cast<NpAuthGetTokenFn>(trampoline);
+            g_installedNpAuthGetTokenA = true;
+        }
+    }
+    if (getIdTokenV3 && !g_installedNpAuthGetTokenV3) {
+        void* trampoline = installDetour(getIdTokenV3,
+                                         reinterpret_cast<void*>(&lsoHookNpAuthGetIdToken),
+                                         "sceNpAuthGetIdTokenV3");
+        if (trampoline) {
+            g_trampolineNpAuthGetTokenV3 = reinterpret_cast<NpAuthGetTokenFn>(trampoline);
+            g_installedNpAuthGetTokenV3 = true;
+        }
+    }
+    if (pollAsync && !g_installedNpAuthPollAsync) {
+        void* trampoline = installDetour(pollAsync,
+                                         reinterpret_cast<void*>(&lsoHookNpAuthPollAsync),
+                                         "sceNpAuthPollAsync");
+        if (trampoline) {
+            g_trampolineNpAuthPollAsync = reinterpret_cast<NpAuthPollFn>(trampoline);
+            g_installedNpAuthPollAsync = true;
+        }
+    }
+    if (waitAsync && !g_installedNpAuthWaitAsync) {
+        void* trampoline = installDetour(waitAsync,
+                                         reinterpret_cast<void*>(&lsoHookNpAuthWaitAsync),
+                                         "sceNpAuthWaitAsync");
+        if (trampoline) {
+            g_trampolineNpAuthWaitAsync = reinterpret_cast<NpAuthPollFn>(trampoline);
+            g_installedNpAuthWaitAsync = true;
+        }
+    }
+}
+
+// ---- UserService sign-in (libSceUserService) ----
+// The NP manager derives its state from UserService login events; some
+// titles also query UserService directly. Force a signed-in reading and
+// synthesize one LOGIN event for sceUserServiceGetEvent pollers.
+namespace {
+
+using UserServiceGetEventFn = int (*)(void* event);
+using UserServiceGetSigninStateFn = int (*)(int32_t userId, int32_t* state);
+using UserServiceIsLoggedInFn = int (*)(int32_t userId);
+using UserServiceGetNpAccountIdFn = int (*)(int32_t userId, uint64_t* accountId);
+
+UserServiceGetEventFn g_trampolineUserGetEvent = nullptr;
+UserServiceGetSigninStateFn g_trampolineUserGetSigninState = nullptr;
+UserServiceIsLoggedInFn g_trampolineUserIsLoggedIn = nullptr;
+UserServiceGetNpAccountIdFn g_trampolineUserGetNpAccountId = nullptr;
+bool g_userLoginEventDelivered = false;
+
+} // namespace
+
+extern "C" int lsoHookUserServiceGetEvent(void* event) {
+    int rc = -1;
+    if (g_trampolineUserGetEvent) rc = g_trampolineUserGetEvent(event);
+    if (rc != 0 && !g_userLoginEventDelivered && event &&
+        reinterpret_cast<std::uintptr_t>(event) >= 0x10000) {
+        // OrbisUserServiceEvent { int32 type; int32 userId } — LOGIN = 0.
+        auto* words = static_cast<int32_t*>(event);
+        words[0] = 0;
+        words[1] = g_haveNpUserId ? g_lastNpUserId : 0x10000000;
+        g_userLoginEventDelivered = true;
+        logNpCall("sceUserServiceGetEvent synthetic LOGIN uid", words[1]);
+        return 0;
+    }
+    logNpCall("sceUserServiceGetEvent rc", rc);
+    return rc;
+}
+
+extern "C" int lsoHookUserServiceGetSigninState(int32_t userId, int32_t* state) {
+    noteNpUserId(userId);
+    int rc = -1;
+    int32_t orig = 999;
+    if (g_trampolineUserGetSigninState) {
+        rc = g_trampolineUserGetSigninState(userId, state);
+        if (state) orig = *state;
+    }
+    if (state) *state = 1; // signed in (value confirmed via orig log next round)
+    logNpCall("sceUserServiceGetSigninState orig", orig);
+    return 0;
+}
+
+extern "C" int lsoHookUserServiceIsLoggedIn(int32_t userId) {
+    noteNpUserId(userId);
+    int rc = -1;
+    if (g_trampolineUserIsLoggedIn) rc = g_trampolineUserIsLoggedIn(userId);
+    logNpCall("sceUserServiceIsLoggedIn orig", rc);
+    return 1;
+}
+
+extern "C" int lsoHookUserServiceGetNpAccountId(int32_t userId, uint64_t* accountId) {
+    noteNpUserId(userId);
+    int rc = -1;
+    if (g_trampolineUserGetNpAccountId) rc = g_trampolineUserGetNpAccountId(userId, accountId);
+    if (accountId && (rc != 0 || *accountId == 0)) {
+        *accountId = 0x4C534F4C4F43414CULL; // "LSOLOCAL"
+        rc = 0;
+    }
+    logNpCall("sceUserServiceGetNpAccountId rc", rc);
+    return rc;
+}
+
+bool g_installedUserGetEvent = false;
+bool g_installedUserGetSigninState = false;
+bool g_installedUserIsLoggedIn = false;
+bool g_installedUserGetNpAccountId = false;
+
+void installUserServiceHooks(void* getEvent, void* getSigninState, void* isLoggedIn,
+                             void* getNpAccountId) {
+    if (getEvent && !g_installedUserGetEvent) {
+        void* trampoline = installDetour(getEvent,
+                                         reinterpret_cast<void*>(&lsoHookUserServiceGetEvent),
+                                         "sceUserServiceGetEvent");
+        if (trampoline) {
+            g_trampolineUserGetEvent = reinterpret_cast<UserServiceGetEventFn>(trampoline);
+            g_installedUserGetEvent = true;
+        }
+    }
+    if (getSigninState && !g_installedUserGetSigninState) {
+        void* trampoline = installDetour(getSigninState,
+                                         reinterpret_cast<void*>(&lsoHookUserServiceGetSigninState),
+                                         "sceUserServiceGetSigninState");
+        if (trampoline) {
+            g_trampolineUserGetSigninState = reinterpret_cast<UserServiceGetSigninStateFn>(trampoline);
+            g_installedUserGetSigninState = true;
+        }
+    }
+    if (isLoggedIn && !g_installedUserIsLoggedIn) {
+        void* trampoline = installDetour(isLoggedIn,
+                                         reinterpret_cast<void*>(&lsoHookUserServiceIsLoggedIn),
+                                         "sceUserServiceIsLoggedIn");
+        if (trampoline) {
+            g_trampolineUserIsLoggedIn = reinterpret_cast<UserServiceIsLoggedInFn>(trampoline);
+            g_installedUserIsLoggedIn = true;
+        }
+    }
+    if (getNpAccountId && !g_installedUserGetNpAccountId) {
+        void* trampoline = installDetour(getNpAccountId,
+                                         reinterpret_cast<void*>(&lsoHookUserServiceGetNpAccountId),
+                                         "sceUserServiceGetNpAccountId");
+        if (trampoline) {
+            g_trampolineUserGetNpAccountId = reinterpret_cast<UserServiceGetNpAccountIdFn>(trampoline);
+            g_installedUserGetNpAccountId = true;
         }
     }
 }
