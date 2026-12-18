@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  plugin:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: plugin
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Configure host build (core + runtime + tests)
+        run: cmake -S . -B build -DLSO_BUILD_PS4=OFF -DLSO_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Run host tests (core, primitives, DB, server, endpoints, auth)
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Build content pipeline output
+        run: node tools/make-content.mjs

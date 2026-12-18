@@ -1,0 +1,41 @@
+{
+  "appVer": "1.57",
+  "buildId": null,
+  "moduleName": "eboot.bin",
+  "status": "needs-validation",
+  "notes": "Reference patterns were recovered from the old LSOPlugin and are only known to apply to 1.52-1.56. Validate every pattern against the 1.57 eboot before setting status to validated. The embedded server speaks plain HTTP, so schemeStrings rewrite https:// to http:// after the host strings are replaced with the loopback address (string-compaction keeps URL paths intact). Runtime-built URLs/hosts that never existed as literals are redirected by the libSceHttp/DNS/connect hooks, and the server auto-issues a local ticket for an empty auth code — so the byte patches (currently none) are defence in depth, except the is_safe_to_progress gate if the build checks it before the first ROS call. The cert pattern is optional in http mode; the auth injection point still requires reverse engineering.",
+  "certPattern": null,
+  "patterns": [
+    {
+      "name": "is_safe_to_progress_prologue",
+      "pattern": "55 48 89 E5 41 57 41 56 53 48 83 EC 28 4C 8B 35 3C 82 64 02 49 8B 06 48",
+      "source": "LSOPlugin 1.56",
+      "verified": false
+    },
+    {
+      "name": "is_safe_to_progress_prologue_alt",
+      "pattern": "55 48 89 E5 53 50 48 89 FB E8 D2 48 FF FF 48",
+      "source": "LSOPlugin 1.54/1.55",
+      "verified": false
+    }
+  ],
+  "patches": [],
+  "hostStrings": [
+    { "find": "ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "prod.ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "accounts-prod.ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "feed-gta5-prod.ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "ps-gta5-prod.ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "mm-gta5-prod.ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "ugc-gta5-prod.ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "prs-gta5-prod.ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "inbox-gta5-prod.ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "crews-gta5-prod.ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "cs-gta5-prod.ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "prod.cloud.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "prod.telemetry.ros.rockstargames.com", "replace": "{{DOMAIN}}" }
+  ],
+  "schemeStrings": [
+    { "find": "https://", "replace": "http://" }
+  ]
+}

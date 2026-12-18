@@ -1,0 +1,28 @@
+{
+  "appVer": "latest",
+  "buildId": null,
+  "moduleName": "eboot.bin",
+  "status": "needs-validation",
+  "notes": "Generated placeholder. Fill buildId/patterns/patches/certPattern from the target eboot and run tools/verify-patterns.mjs before using this descriptor. schemeStrings rewrites https:// to http:// so the embedded loopback server stays plain HTTP.",
+  "certPattern": null,
+  "patterns": [],
+  "patches": [],
+  "hostStrings": [
+    { "find": "ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "prod.ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "accounts-prod.ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "feed-gta5-prod.ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "ps-gta5-prod.ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "mm-gta5-prod.ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "ugc-gta5-prod.ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "prs-gta5-prod.ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "inbox-gta5-prod.ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "crews-gta5-prod.ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "cs-gta5-prod.ros.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "prod.cloud.rockstargames.com", "replace": "{{DOMAIN}}" },
+    { "find": "prod.telemetry.ros.rockstargames.com", "replace": "{{DOMAIN}}" }
+  ],
+  "schemeStrings": [
+    { "find": "https://", "replace": "http://" }
+  ]
+}

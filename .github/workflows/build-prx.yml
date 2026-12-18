@@ -1,0 +1,65 @@
+name: Build PS4 plugin (PRX)
+
+# Builds the GoldHEN SPRX (LSOPlugin.prx) with the OpenOrbis toolchain and
+# uploads it as a workflow artifact. The host test suite lives in ci.yml;
+# this workflow is the distributable binary. Toolchain pin: OpenOrbis
+# v0.5.4 (toolchain-llvm-18) + distro clang/lld 18, matching the versions
+# the toolchain tarball itself was built with.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  prx:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM 18 (clang / lld / llvm-ar)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18 llvm-18
+
+      - name: Download OpenOrbis toolchain v0.5.4 (sha256-pinned)
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fL --retry 3 -o oo.tar.gz \
+            https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz
+          echo '3c7cd5bb593ca74fa1c13fd59f3938dc0fc07985167f7275063019e63abe4526  oo.tar.gz' | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/openorbis"
+          tar -xzf oo.tar.gz --strip-components=2 -C "$RUNNER_TEMP/openorbis"
+          echo "OO_PS4_TOOLCHAIN=$RUNNER_TEMP/openorbis" >> "$GITHUB_ENV"
+
+      # plugin/cmake/ps4-toolchain.cmake resolves the compiler from
+      # $OO_PS4_TOOLCHAIN/bin; the release tarball ships the ar/ranlib
+      # stubs but clang itself comes from the distro LLVM install.
+      - name: Provide clang tools inside the toolchain bin dir
+        run: |
+          for t in clang clang++ llvm-ar llvm-ranlib; do
+            if [ ! -e "$OO_PS4_TOOLCHAIN/bin/$t" ]; then
+              ln -s "/usr/lib/llvm-18/bin/$t" "$OO_PS4_TOOLCHAIN/bin/$t"
+            fi
+          done
+          chmod +x "$OO_PS4_TOOLCHAIN/bin/linux/create-fself" || true
+          ls "$OO_PS4_TOOLCHAIN/bin" | head -20
+          ls "$OO_PS4_TOOLCHAIN" | head -20
+
+      - name: Configure PS4 build
+        run: |
+          cmake -S plugin -B plugin/build-ps4 \
+            -DLSO_BUILD_PS4=ON -DLSO_BUILD_TESTS=OFF \
+            -DCMAKE_TOOLCHAIN_FILE=plugin/cmake/ps4-toolchain.cmake
+
+      - name: Build
+        run: cmake --build plugin/build-ps4 -j"$(nproc)"
+
+      - name: Upload PRX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LSOPlugin-prx
+          path: |
+            plugin/build-ps4/LSOPlugin.prx
+            plugin/build-ps4/LSOPlugin.oelf
+          if-no-files-found: error
