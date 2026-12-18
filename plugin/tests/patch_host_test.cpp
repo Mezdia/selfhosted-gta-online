@@ -42,11 +42,15 @@ int main() {
         const std::size_t patched = lso::ps4::applyHostStrings(
             buffer.data(), buffer.size(), orderingPatches, "127.0.0.1:20862");
         const std::string result(reinterpret_cast<char*>(buffer.data()));
-        // Both hostnames must resolve to the full replacement, including the
-        // port suffix; the shorter patch must not truncate the longer host.
-        if (patched < 2 || result.find("https://127.0.0.1:20862/path") == std::string::npos ||
-            result.find("127.0.0.1:20862") != result.find("https://127.0.0.1:20862")) {
-            std::cerr << "host ordering test failed: " << result << "\n";
+        // Longest-first invariant: the long entry consumes the only
+        // occurrence (the short hostname exists solely as its substring),
+        // so exactly one replacement happens and the URL survives whole,
+        // port suffix and path included. (The previous assertion demanded
+        // patched >= 2 plus an impossible index equality; it never ran —
+        // the test was gated to non-Windows hosts — and could not pass
+        // under correct longest-first semantics.)
+        if (patched != 1 || result != "GET https://127.0.0.1:20862/path") {
+            std::cerr << "host ordering test failed: " << result << " (patched=" << patched << ")\n";
             return 1;
         }
     }
